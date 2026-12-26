@@ -271,7 +271,17 @@ public:
   enum Rotation {Up, Right, Down, Left};
 
   HashType hilbert(CoordinateType x, CoordinateType y) const {
-    return hilbert(x, y, nullptr);
+    const Tables& tables = get_tables();
+    HashType result = 0;
+    uint8_t state = 0;
+    for (int shift = static_cast<int>(sizeof(CoordinateType) << 3) - 4; shift >= 0; shift -= 4) {
+      uint32_t idx = (static_cast<uint32_t>((x >> shift) & 0xFu) << 4)
+                   | static_cast<uint32_t>((y >> shift) & 0xFu);
+      uint16_t entry = tables.encode[state][idx];
+      result = static_cast<HashType>((result << 8) | (entry & 0xFFu));
+      state = static_cast<uint8_t>(entry >> 8);
+    }
+    return result;
   }
 
   // Map from the point (x, y) to the length down the Hilbert curve of #bits(sizeof(CoordinateType))
@@ -280,39 +290,38 @@ public:
   //            quadrant rotations at each iteration of hilbert curve generation; ignored if
   //            nullptr.
   HashType hilbert(CoordinateType x, CoordinateType y, Rotation* rotations) const {
+    if (rotations == nullptr) {
+      return hilbert(x, y);
+    }
+    const Tables& tables = get_tables();
     HashType result = 0;
-    Rotation rotation = Up;
-    for (int i = (sizeof(CoordinateType) << 3) - 1; i >= 0; --i) {
-      uint8_t quadrant = 0;
-      // | 0 | 3 |
-      //  -------
-      // | 1 | 2 |
-      if (x & (1 << i)) {
-        if (y & (1 << i)) {
-          quadrant = 3;
-        } else {
-          quadrant = 2;
-        }
-      } else {
-        if (y & (1 << i)) {
-          quadrant = 0;
-        } else {
-          quadrant = 1;
-        }
-      }
-
-      if (rotations != nullptr) {
-        rotations[i] = rotation;
-      }
-      HashType rotated = rotate(rotation, quadrant);
-      rotation = new_rotation(rotation, rotated);
-      result |= (rotated << (i << 1));
+    uint8_t state = 0;
+    for (int i = static_cast<int>(sizeof(CoordinateType) << 3) - 1; i >= 0; --i) {
+      uint8_t xi = static_cast<uint8_t>((x >> i) & 1u);
+      uint8_t yi = static_cast<uint8_t>((y >> i) & 1u);
+      uint8_t quadrant = static_cast<uint8_t>((xi << 1) | (xi ^ yi ^ 1u));
+      rotations[i] = static_cast<Rotation>(state);
+      uint8_t rotated = tables.rotate[state][quadrant];
+      state = tables.next_rot[state][rotated];
+      result |= (static_cast<HashType>(rotated) << (i << 1));
     }
     return result;
   }
 
   void unhilbert(HashType d, CoordinateType& x, CoordinateType& y) const {
-    unhilbert(d, x, y, nullptr);
+    const Tables& tables = get_tables();
+    CoordinateType rx = 0;
+    CoordinateType ry = 0;
+    uint8_t state = 0;
+    for (int shift = static_cast<int>(sizeof(HashType) << 3) - 8; shift >= 0; shift -= 8) {
+      uint32_t d_byte = static_cast<uint32_t>((d >> shift) & 0xFFu);
+      uint16_t entry = tables.decode[state][d_byte];
+      rx = static_cast<CoordinateType>((rx << 4) | ((entry >> 4) & 0xFu));
+      ry = static_cast<CoordinateType>((ry << 4) | (entry & 0xFu));
+      state = static_cast<uint8_t>(entry >> 8);
+    }
+    x = rx;
+    y = ry;
   }
 
   // Map from d, the output of the hilbert function, to the point (x, y).
@@ -320,110 +329,92 @@ public:
   //            quadrant rotations at each iteration of hilbert curve generation; ignored if
   //            nullptr.
   void unhilbert(HashType d, CoordinateType& x, CoordinateType& y, Rotation* rotations) const {
-    x = 0;
-    y = 0;
-    Rotation rotation = Up;
-    for (int i = (sizeof(CoordinateType) << 3) - 1; i >= 0; --i) {
-      if (rotations != nullptr) {
-        rotations[i] = rotation;
-      }
-      uint8_t quadrant = ((d & (3ll << (i << 1))) >> (i << 1));
-      uint8_t unrotated = rotate(rotation, quadrant);
-      rotation = new_rotation(rotation, quadrant);
-      // | 0 | 3 |
-      //  -------
-      // | 1 | 2 |
-      switch (unrotated) {
-        case 0:
-          y |= (1 << i);
-          break;
-        case 1:
-          // no op
-          break;
-        case 2:
-          x |= (1 << i);
-          break;
-        case 3:
-          x |= (1 << i);
-          y |= (1 << i);
-          break;
-        default:
-          throw std::runtime_error("internal error");
-      }
+    if (rotations == nullptr) {
+      unhilbert(d, x, y);
+      return;
     }
+    const Tables& tables = get_tables();
+    CoordinateType rx = 0;
+    CoordinateType ry = 0;
+    uint8_t state = 0;
+    for (int i = static_cast<int>(sizeof(CoordinateType) << 3) - 1; i >= 0; --i) {
+      rotations[i] = static_cast<Rotation>(state);
+      uint8_t quadrant = static_cast<uint8_t>((d >> (i << 1)) & 3u);
+      uint8_t unrotated = tables.rotate[state][quadrant];
+      state = tables.next_rot[state][quadrant];
+      uint8_t xb = static_cast<uint8_t>((unrotated >> 1) & 1u);
+      uint8_t yb = static_cast<uint8_t>(((unrotated >> 1) ^ (unrotated ^ 1u)) & 1u);
+      rx = static_cast<CoordinateType>(rx | (static_cast<CoordinateType>(xb) << i));
+      ry = static_cast<CoordinateType>(ry | (static_cast<CoordinateType>(yb) << i));
+    }
+    x = rx;
+    y = ry;
   }
 
 private:
-  // Rotate quadrant by rotation. The provided quadrant is with respect to the Up rotation.
-  //
-  // Note that this function is self-inverting in the sense that rotate(r, rotate(r, x)) == x.
-  uint8_t rotate(Rotation rotation, uint8_t quadrant) const {
-    // | 2 | 3 |
-    //  -------
-    // | 1 | 0 |
-    static uint8_t right[4] = {2, 1, 0, 3};
-    // | 2 | 1 |
-    //  -------
-    // | 3 | 0 |
-    static uint8_t down[4] = {2, 3, 0, 1};
-    // | 0 | 1 |
-    //  -------
-    // | 3 | 2 |
-    static uint8_t left[4] = {0, 3, 2, 1};
+  struct Tables {
+    uint8_t rotate[4][4];
+    uint8_t next_rot[4][4];
+    uint16_t encode[4][256];
+    uint16_t decode[4][256];
 
-    switch (rotation) {
-      case Up:
-        return quadrant;
-      case Right:
-        return right[quadrant];
-      case Down:
-        return down[quadrant];
-      case Left:
-        return left[quadrant];
-      default:
-        throw std::runtime_error("internal error");
-    }
-  }
-
-  // Compute the new rotation for quadrant and rotation. The provided quadrant is with respect to
-  // rotation.
-  Rotation new_rotation(Rotation rotation, uint8_t quadrant) const {
-    Rotation result = rotation;
-    // | Left | Right |
-    //  --------------
-    // |  Up  |   Up  |
-    if (quadrant == 0) {
-      switch (rotation) {
-        case Up:
-          result = Left;
-          break;
-        case Right:
-          result = Down;
-          break;
-        case Down:
-          result = Right;
-          break;
-        case Left:
-          result = Up;
-          break;
+    Tables() {
+      const uint8_t rot_init[4][4] = {
+        {0, 1, 2, 3}, // Up
+        {2, 1, 0, 3}, // Right
+        {2, 3, 0, 1}, // Down
+        {0, 3, 2, 1}  // Left
+      };
+      const uint8_t next_init[4][4] = {
+        {Left, Up, Up, Right},     // Up
+        {Down, Right, Right, Up},  // Right
+        {Right, Down, Down, Left}, // Down
+        {Up, Left, Left, Down}     // Left
+      };
+      for (int s = 0; s < 4; ++s) {
+        for (int q = 0; q < 4; ++q) {
+          rotate[s][q] = rot_init[s][q];
+          next_rot[s][q] = next_init[s][q];
+        }
       }
-    } else if (quadrant == 3) {
-      switch (rotation) {
-        case Up:
-          result = Right;
-          break;
-        case Right:
-          result = Up;
-          break;
-        case Down:
-          result = Left;
-          break;
-        case Left:
-          result = Down;
-          break;
+      for (uint32_t s = 0; s < 4; ++s) {
+        for (uint32_t idx = 0; idx < 256; ++idx) {
+          uint32_t x4 = idx >> 4;
+          uint32_t y4 = idx & 0xFu;
+          uint32_t st = s;
+          uint32_t h8 = 0;
+          for (int b = 3; b >= 0; --b) {
+            uint32_t xi = (x4 >> b) & 1u;
+            uint32_t yi = (y4 >> b) & 1u;
+            uint32_t quad = (xi << 1) | (xi ^ yi ^ 1u);
+            uint32_t rot = rotate[st][quad];
+            st = next_rot[st][rot];
+            h8 = (h8 << 2) | rot;
+          }
+          encode[s][idx] = static_cast<uint16_t>((st << 8) | h8);
+        }
+        for (uint32_t d8 = 0; d8 < 256; ++d8) {
+          uint32_t st = s;
+          uint32_t x4 = 0;
+          uint32_t y4 = 0;
+          for (int b = 3; b >= 0; --b) {
+            uint32_t quad = (d8 >> (b << 1)) & 3u;
+            uint32_t unrot = rotate[st][quad];
+            st = next_rot[st][quad];
+            uint32_t xb = (unrot >> 1) & 1u;
+            uint32_t yb = ((unrot >> 1) ^ (unrot ^ 1u)) & 1u;
+            x4 = (x4 << 1) | xb;
+            y4 = (y4 << 1) | yb;
+          }
+          decode[s][d8] = static_cast<uint16_t>((st << 8) | (x4 << 4) | y4);
+        }
       }
     }
-    return result;
+  };
+
+  static const Tables& get_tables() {
+    static const Tables tables;
+    return tables;
   }
 };
 
@@ -523,17 +514,20 @@ public:
   // Calculate the joint GeoPrefix for h1 and h2.
   static GeoPrefix<CoordinateSystem, HashType> joint_prefix(
       GeoHash<CoordinateSystem, HashType> h1, GeoHash<CoordinateSystem, HashType> h2) {
-    HashType value = 0;
-    uint8_t offset = (sizeof(HashType) << 3);
-    for (size_t i = 0; i < (sizeof(HashType) << 3); ++i) {
-      HashType mask = 1ll << ((sizeof(HashType) << 3) - 1 - i);
-      if ((h1.value() & mask) != (h2.value() & mask)) {
-        break;
-      }
-      value |= (h1.value() & mask);
-      --offset;
+    uint64_t diff = static_cast<uint64_t>(h1.value() ^ h2.value());
+    if (diff == 0) {
+      return GeoPrefix<CoordinateSystem, HashType>(h1.value(), 0);
     }
-    return GeoPrefix<CoordinateSystem, HashType>(value, offset);
+#if defined(__GNUC__) || defined(__clang__)
+    uint8_t offset = static_cast<uint8_t>(64 - __builtin_clzll(diff));
+#else
+    uint8_t offset = 0;
+    while (diff != 0) {
+      diff >>= 1;
+      ++offset;
+    }
+#endif
+    return GeoPrefix<CoordinateSystem, HashType>(h1.value(), offset);
   }
 
   // Compute a collection of prefixes such that any point within bounds will exhibit a prefix from
