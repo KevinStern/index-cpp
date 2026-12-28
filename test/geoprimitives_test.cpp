@@ -71,6 +71,10 @@ void GeoPrefixJointPrefixTestHelper() {
   ASSERT_EQ(AnchoredGeoPrefix(8, 3), AnchoredGeoPrefix::joint_prefix(8, 12));
   ASSERT_EQ(AnchoredGeoPrefix(0, (sizeof(HashType) << 3)),
             AnchoredGeoPrefix::joint_prefix(0, 1ll << ((sizeof(HashType) << 3) - 1)));
+  ASSERT_EQ(AnchoredGeoPrefix(0, 0), AnchoredGeoPrefix::joint_prefix(0, 0));
+  ASSERT_EQ(AnchoredGeoPrefix(8, 0), AnchoredGeoPrefix::joint_prefix(8, 8));
+  HashType all_ones = static_cast<HashType>(~HashType(0));
+  ASSERT_EQ(AnchoredGeoPrefix(all_ones, 0), AnchoredGeoPrefix::joint_prefix(all_ones, all_ones));
   for (size_t i = 8; i < 16; ++i) {
     ASSERT_TRUE(AnchoredGeoPrefix(8, 3).applies_to(i));
   }
@@ -174,4 +178,61 @@ TEST(UnHilbert) {
   UnHilbertTestHelper<uint64_t>();
   UnHilbertTestHelper<uint32_t>();
   UnHilbertTestHelper<uint16_t>();
+}
+
+namespace {
+template <typename HashType>
+void HilbertRotationsTestHelper() {
+  typedef typename HashTypeInterpreter<HashType>::CoordinateType CoordinateType;
+  const size_t kCoordBits = sizeof(CoordinateType) << 3;
+
+  Hilbert<HashType> hilbert;
+  CoordinateType max_coord = static_cast<CoordinateType>(~CoordinateType(0));
+  const CoordinateType samples[] = {
+    0,
+    1,
+    2,
+    3,
+    static_cast<CoordinateType>(max_coord >> 1),
+    static_cast<CoordinateType>(max_coord - 1),
+    max_coord
+  };
+  const size_t n = sizeof(samples) / sizeof(samples[0]);
+
+  for (size_t si = 0; si < n; ++si) {
+    for (size_t sj = 0; sj < n; ++sj) {
+      CoordinateType x = samples[si];
+      CoordinateType y = samples[sj];
+      typename Hilbert<HashType>::Rotation enc_rots[kCoordBits];
+      typename Hilbert<HashType>::Rotation dec_rots[kCoordBits];
+
+      HashType d_fast = hilbert.hilbert(x, y);
+      HashType d_null = hilbert.hilbert(x, y, nullptr);
+      HashType d_rot = hilbert.hilbert(x, y, enc_rots);
+      ASSERT_EQ(d_fast, d_null);
+      ASSERT_EQ(d_fast, d_rot);
+
+      CoordinateType rx = 0, ry = 0;
+      hilbert.unhilbert(d_rot, rx, ry, nullptr);
+      ASSERT_EQ(x, rx);
+      ASSERT_EQ(y, ry);
+
+      rx = 0;
+      ry = 0;
+      hilbert.unhilbert(d_rot, rx, ry, dec_rots);
+      ASSERT_EQ(x, rx);
+      ASSERT_EQ(y, ry);
+
+      for (size_t b = 0; b < kCoordBits; ++b) {
+        ASSERT_EQ(enc_rots[b], dec_rots[b]);
+      }
+    }
+  }
+}
+}
+
+TEST(HilbertRotations) {
+  HilbertRotationsTestHelper<uint64_t>();
+  HilbertRotationsTestHelper<uint32_t>();
+  HilbertRotationsTestHelper<uint16_t>();
 }
